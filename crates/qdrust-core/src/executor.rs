@@ -53,9 +53,13 @@ impl CancellationToken {
         self.state.1.notify_waiters();
     }
 
-    async fn cancelled(&self) {
+    pub fn is_cancelled(&self) -> bool {
+        self.state.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub async fn cancelled(&self) {
         let notified = self.state.1.notified();
-        if self.state.0.load(std::sync::atomic::Ordering::Acquire) {
+        if self.is_cancelled() {
             return;
         }
         notified.await;

@@ -15,7 +15,7 @@ pwsh -File scripts/restore-db.ps1 -Backup backups/qdrust-20260818-120000.db -Dat
 
 After restore, start the server and verify `/ready`. The migration runner is forward-only, so rolling back only the image without restoring the database is not supported — take a backup before upgrading the image.
 
-For a portable copy that does not depend on the SQLite file, the admin page has **Backup / Restore** (`GET /api/v1/admin/backup`, `POST /api/v1/admin/restore`), which writes a JSON export of every table and reads it back into either backend. A restore clears **all** tables before loading, not only the ones this particular file contains, so a backup remains restorable after the schema gains a table: the new table simply comes back empty. It is a full-database replacement, not a merge.
+For a portable copy that does not depend on the SQLite file, the admin page has **Backup / Restore** (`GET /api/v1/admin/backup`, `POST /api/v1/admin/restore`). The export reads every table from one database snapshot. The importer checks the required table list and row structure before writing, then replaces all tables in one transaction. Tables added since the original backup format may be absent; they come back empty. This is a full-database replacement, not a merge. Restore during a maintenance window with other writers stopped, and keep the current database backup until the restore is verified.
 
 Release tags matching `v*` publish `linux/amd64` and `linux/arm64` images to GHCR with provenance and SBOM attestations. CI rejects images with known fixed HIGH or CRITICAL vulnerabilities.
 
@@ -51,8 +51,8 @@ machine that was patched and leaves every other deployment failing.
 
 - **租约到期后自动回收**：调度器每 30 秒扫一次，把过期租约的 run 放回 `pending`（若此前请求过取消，则直接标为 `cancelled`），随后由任意一个 worker 重新领取并**重新执行**——这条 run 不会停在 `running` 状态上。
 - **不需要重启才能恢复**：回收逻辑不依赖任何进程内状态，claim 本身也把「过期租约」当成可领取，所以同一个进程里的其它 worker 也会接走它。
-- **代价是同一任务最多等待一个租约时长**：`runs` 上的唯一索引保证一个任务同时只有一条活动 run，所以在租约到期前，那个任务不会被重复触发（避免一次崩溃变成两条并行执行）。
-- **正在跑的那次执行的结果会丢**：已经执行但尚未落库的步骤不会补记，重跑会从头再来。对签到类任务是幂等的；对下单类任务，这正是需要 `retry_count` 保持默认 0 的原因。
+- **旧 worker 不能覆盖新结果**：每次领取生成独立租约标识；重新领取会清掉旧尝试的步骤，只有当前持有者能写入新步骤和最终结果。
+- **外部操作可能重复**：恢复会从头重跑，无法撤回已发出的 HTTP 请求。`retry_count=0` 只关闭失败后的定时重试，不会关闭过期租约恢复。下单等非幂等操作应使用目标 API 支持的幂等键，或不要用自动化任务执行。
 
 ## 发布检查清单
 
@@ -71,6 +71,17 @@ machine that was patched and leaves every other deployment failing.
 - Back up the deployment database before replacing an existing image.
 
 ### 浏览器验收
+
+Chromium 主流程已接入 CI：初始化管理员、导入 HAR、创建并执行任务、查看步骤和运行历史。可以在本地使用隔离的内存 SQLite 重跑：
+
+```powershell
+cargo build --locked --bin qdrust-server
+npm --prefix webui run build
+npm --prefix webui exec -- playwright install chromium
+npm --prefix webui run test:e2e
+```
+
+其余人工检查：
 
 - Initialize the first administrator and sign out/in.
 - Import and edit a representative legacy QD HAR.

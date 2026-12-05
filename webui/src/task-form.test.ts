@@ -13,6 +13,7 @@ import { describe, expect, it } from "vitest";
  * dependency for one form.
  */
 const app = readFileSync(new URL("./App.vue", import.meta.url), "utf8");
+const dialog = readFileSync(new URL("./TaskFormDialog.vue", import.meta.url), "utf8");
 
 describe("task form template dropdown", () => {
   const options = app.slice(
@@ -43,7 +44,7 @@ describe("task form template dropdown", () => {
   });
 
   it("offers the dropdown a filter box, so hundreds of templates can be searched", () => {
-    expect(app).toMatch(/<Dropdown[^>]*v-model="taskForm\.templateId"[^>]*filterable/);
+    expect(dialog).toMatch(/<Dropdown[^>]*v-model="taskForm\.templateId"[^>]*filterable/);
   });
 
   it("still offers the no-template fallback, and only on the edit path", () => {
@@ -81,7 +82,8 @@ describe("task form template variables", () => {
 
   it("populates on the templates-page button and on a dropdown pick", () => {
     expect(block("function createTaskFromTemplate")).toContain("onTemplatePicked()");
-    expect(app).toMatch(/<Dropdown[^>]*v-model="taskForm\.templateId"[^>]*@change="onTemplatePicked"/);
+    expect(app).toContain('@template-picked="onTemplatePicked"');
+    expect(dialog).toMatch(/<Dropdown[^>]*v-model="taskForm\.templateId"[^>]*@change="emit\('templatePicked'\)"/);
   });
 
   it("seeds each row from the template's declared defaults", () => {
@@ -90,7 +92,7 @@ describe("task form template variables", () => {
 
   it("offers a test run for the selected template", () => {
     expect(app).toContain("api.testTemplate(");
-    expect(app).toMatch(/@click="runTemplateTest"/);
+    expect(app).toContain('@test="runTemplateTest"');
   });
 });
 

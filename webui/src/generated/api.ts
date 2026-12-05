@@ -390,7 +390,7 @@ export interface paths {
         put?: never;
         /**
          * Re-send one recorded delivery
-         * @description Re-renders and re-sends one attempt, appending a new row to the ledger. The binding and channel are read fresh, so a channel fixed after the failure is exercised as it is now.
+         * @description Re-renders and re-sends the latest attempt for this binding and event, appending a new row to the ledger. A stale attempt or a retry already in progress returns 409. The binding and channel are read fresh.
          */
         post: operations["retryNotificationDelivery"];
         delete?: never;

@@ -49,9 +49,8 @@ jobs:
   # tree drifting from the first, a reserved word that needs backticks, and the
   # absence of foreign keys, which makes every "it cascades" assumption wrong.
   #
-  # Three things are checked: the two migration trees describe the same schema,
-  # the binary boots against MySQL, and a task deleted through the API really
-  # takes its runs and steps with it (no cascade would have done that for us).
+  # Check schema parity, execution, backup/restore, and explicit child cleanup
+  # against the real MySQL server.
   mysql:
     runs-on: ubuntu-latest
     services:
@@ -77,7 +76,7 @@ jobs:
       - name: The two migration trees describe one schema
         run: python3 scripts/check-schema-parity.py --mysql-host 127.0.0.1 --mysql-user root
 
-      - name: Boot, run and delete against MySQL
+      - name: Boot, run, back up, restore and delete against MySQL
         run: |
           set -euo pipefail
           cargo build --bin qdrust-server
@@ -101,8 +100,8 @@ jobs:
           done
           curl -fsS "$BASE/ready" >/dev/null
 
-          # Register + login exercises LAST_INSERT_ID and the session writes.
-          curl -fsS -X POST "$BASE/api/v1/auth/register" \
+          # Bootstrap + login exercises LAST_INSERT_ID and session writes.
+          curl -fsS -X POST "$BASE/api/v1/auth/bootstrap" \
             -H 'Content-Type: application/json' \
             -d '{"username":"cismoke","password":"ci-smoke-password"}' >/dev/null
           curl -fsS -c jar.txt -X POST "$BASE/api/v1/auth/login" \
@@ -124,6 +123,16 @@ jobs:
             sleep 1
           done
           test "$status" = succeeded
+
+          curl -fsS -b jar.txt "$BASE/api/v1/admin/backup" -o backup.json
+          python3 -c 'import json; backup = json.load(open("backup.json")); del backup["tasks"]; json.dump(backup, open("incomplete.json", "w"))'
+          restore_status=$(curl -sS -o /dev/null -w '%{http_code}' -b jar.txt -X POST "$BASE/api/v1/admin/restore" \
+            -H 'Content-Type: application/json' -H "x-csrf-token: $csrf" --data-binary @incomplete.json)
+          test "$restore_status" = 422
+          curl -fsS -b jar.txt -X POST "$BASE/api/v1/admin/restore" \
+            -H 'Content-Type: application/json' -H "x-csrf-token: $csrf" --data-binary @backup.json >/dev/null
+          curl -fsS -b jar.txt "$BASE/api/v1/tasks/1/runs" \
+            | python3 -c 'import json,sys; assert json.load(sys.stdin)[0]["status"] == "succeeded"'
 
           curl -fsS -b jar.txt -X DELETE "$BASE/api/v1/tasks/1" -H "x-csrf-token: $csrf" >/dev/null
 
@@ -158,6 +167,11 @@ jobs:
       - run: npm audit --audit-level=high
       - name: Generated client is current
         run: git diff --exit-code -- src/generated/api.ts
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --bin qdrust-server
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
 
   # The Python MCP server (mcp/): nothing to compile, so CI only needs uv, ruff
   # and the tests — one of which spawns the server over stdio and lists tools.

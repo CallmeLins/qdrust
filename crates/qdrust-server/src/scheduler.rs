@@ -29,7 +29,7 @@ use crate::{
     email::EmailClient,
     model::{PluginManifest, RunStep, Task, Template},
     outbound::OutboundHttp,
-    store::Store,
+    store::{RunCompletion, Store},
 };
 
 /// How much of the schedule may run at once.
@@ -104,10 +104,8 @@ pub fn spawn(
         let claims = claims.clone();
         let max_per_user = concurrency.max_per_user;
         tokio::spawn(async move {
-            // One name per loop: a lease records which worker holds it, and
-            // `start_leased_run` only accepts a claim from its own.
-            let worker = format!("worker-{}-{index}", std::process::id());
             loop {
+                let worker = format!("worker-{index}-{:032x}", rand::random::<u128>());
                 let (claimed, failed) = {
                     let _guard = claims.lock().await;
                     match store
@@ -538,6 +536,7 @@ async fn execute_with_run(
     let observer_store = store.clone();
     let observer_events = run_events.clone();
     let observer_run_id = run.id;
+    let observer_worker = worker.to_owned();
     let observation = Arc::new(tokio::sync::Mutex::new(RunObservation::default()));
     let observer_observation = observation.clone();
     let observer_task = tokio::spawn(async move {
@@ -611,7 +610,12 @@ async fn execute_with_run(
                 let _ = observer_events.send(event);
             }
             if let Some(record) = record
-                && observer_store.record_run_step(&record).await.is_ok()
+                && matches!(
+                    observer_store
+                        .record_leased_run_step(&record, &observer_worker)
+                        .await,
+                    Ok(true)
+                )
             {
                 observer_observation.lock().await.steps.push(record.clone());
                 let _ = observer_events.send(Value::from(crate::api::RunEvent {
@@ -625,6 +629,8 @@ async fn execute_with_run(
         }
     });
     let observation_for_outcome = observation.clone();
+    let cancellation = CancellationToken::new();
+    let supervisor = spawn_run_supervisor(store.clone(), run.id, worker, cancellation.clone());
     let result = async {
         let variables = task_variables(&task);
         if let Some(template_id) = task.template_id {
@@ -632,12 +638,6 @@ async fn execute_with_run(
                 .get_template(template_id)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("task template not found"))?;
-            // Cancel/lease supervision: a background loop cancels the in-flight
-            // execution as soon as the API sets cancel_requested and renews the
-            // 300s lease every 60 seconds. It is aborted when execution ends.
-            let cancellation = CancellationToken::new();
-            let supervisor =
-                spawn_run_supervisor(store.clone(), run.id, worker, cancellation.clone());
             // Plugins are resolved per run so an edit or a disable takes effect
             // on the next execution without a restart.
             let plugins = load_plugins(&store, task.id, browser).await;
@@ -652,7 +652,6 @@ async fn execute_with_run(
                 Some(observer),
             )
             .await;
-            supervisor.abort();
             let (steps, final_variables) = outcome?;
             let _ = steps;
             // QD-style log line: the last extraction usually binds __log__ with
@@ -667,10 +666,10 @@ async fn execute_with_run(
                 log_message,
             ));
         }
-        Ok::<(u16, Option<String>), anyhow::Error>((
-            execute_plain_task(&outbound, &task, &variables, policy).await?,
-            None,
-        ))
+        tokio::select! {
+            _ = cancellation.cancelled() => anyhow::bail!("execution cancelled"),
+            result = execute_plain_task(&outbound, &task, &variables, policy) => Ok((result?, None)),
+        }
     }
     .await;
     drop(observer_tx);
@@ -681,126 +680,106 @@ async fn execute_with_run(
         let state = observation_for_outcome.lock().await;
         state.clone()
     };
-    // The observer has already drained by this point, so the persisted steps
-    // are available to the success branch as well. They are kept as `run_steps`
-    // (the run-history timeline), while the full trace is failure-only.
-    match result {
-        Ok((status, log_message)) => {
-            info!(task_id = task.id, status, "task completed");
-            let _ = store.record_run(task.id, Some(status), None).await;
-            let _ = store.finish_run(run.id, Some(status), None).await;
-            if let Some(log) = log_message.as_deref() {
-                let _ = store.record_run_log(run.id, log).await;
-            }
-            let _ = run_events.send(Value::from(crate::api::RunEvent {
-                run_id: run.id,
-                kind: "status",
-                status: Some("succeeded".into()),
-                step: None,
-                error: None,
-            }));
-            send_notifications(
-                &store,
-                &outbound,
-                &task,
-                run.id,
-                "success",
-                Some(status),
-                None,
-                log_message.as_deref(),
-                email,
-            )
-            .await;
+    let (http_status, log, error, trace) = match result {
+        Ok((status, log)) => (Some(status), log, None, None),
+        Err(err) if cancellation.is_cancelled() => {
+            (None, None, Some(bounded_error(&format!("{err:#}"))), None)
         }
         Err(err) => {
-            // Include the anyhow cause chain so render errors surface their root
-            // cause (e.g. "unknown function a2b_base64") in the run log.
             let message = bounded_error(&format!("{err:#}"));
-            if message.contains("execution cancelled") {
-                // The run was cancelled through the API while executing. finish_run
-                // honours cancel_requested and lands the run in 'cancelled'; do not
-                // record a failed step or fire failure notifications.
-                let _ = store.finish_run(run.id, None, None).await;
-                let _ = run_events.send(Value::from(crate::api::RunEvent {
-                    run_id: run.id,
-                    kind: "status",
-                    status: Some("cancelled".into()),
-                    step: None,
-                    error: None,
-                }));
-                return;
-            }
-            // The anyhow chain, not just the top context: a bare "cannot render
-            // QD template value" told a reporter nothing; the root cause (e.g.
-            // "unknown method: sequence has no method named append (in <string>:6)")
-            // is what they paste back to the issue.
-            error!(task_id = task.id, err = format!("{err:#}"), "task failed");
             let now = Utc::now().timestamp();
             if observation.steps.is_empty() {
                 let _ = store
-                    .record_run_step(&RunStep {
-                        id: 0,
-                        run_id: run.id,
-                        step_index: 0,
-                        name: "execution".into(),
-                        status: "failed".into(),
-                        http_status: None,
-                        body_size: 0,
-                        error: Some(message.clone()),
-                        started_at: now,
-                        finished_at: now,
-                    })
+                    .record_leased_run_step(
+                        &RunStep {
+                            id: 0,
+                            run_id: run.id,
+                            step_index: 0,
+                            name: "execution".into(),
+                            status: "failed".into(),
+                            http_status: None,
+                            body_size: 0,
+                            error: Some(message.clone()),
+                            started_at: now,
+                            finished_at: now,
+                        },
+                        worker,
+                    )
                     .await;
             }
-            let _ = store.record_run(task.id, None, Some(&message)).await;
             let trace = format_trace(&observation.trace, &message);
-            // Commit the diagnostic payload before exposing `failed` to the
-            // WebSocket/UI. A reader who sees the terminal status can then open
-            // the trace without racing this write.
-            let _ = store
-                .record_latest_failed_run_trace(task.id, run.id, &trace)
-                .await;
-            let _ = store.finish_run(run.id, None, Some(&message)).await;
-            let _ = run_events.send(Value::from(crate::api::RunEvent {
-                run_id: run.id,
-                kind: "status",
-                status: Some("failed".into()),
-                step: None,
-                error: Some(message.clone()),
-            }));
-            send_notifications(
-                &store,
-                &outbound,
-                &task,
-                run.id,
-                "failure",
-                None,
-                Some(&message),
-                None,
-                email,
-            )
-            .await;
-            // Retry scheduling: enqueue a delayed retry when the task asks for
-            // it and the retry chain has not exceeded retry_count (-1 = always).
-            let retry_count = task.retry_count.unwrap_or(0);
-            if retry_count != 0 {
-                let original = run.retry_of.unwrap_or(run.id);
-                let done = store.count_retries(original).await.unwrap_or(0);
-                let allowed = retry_count == -1 || done < retry_count;
-                if allowed {
-                    let delay = task.retry_interval_seconds.filter(|v| *v > 0).unwrap_or(60);
-                    match store.schedule_retry(task.id, original, delay).await {
-                        Ok(Some(retry)) => {
-                            info!(
-                                task_id = task.id,
-                                retry_run = retry.id,
-                                delay,
-                                "scheduled retry"
-                            );
-                        }
-                        Ok(None) => {}
-                        Err(err) => error!(%err, task_id = task.id, "cannot schedule retry"),
+            (None, None, Some(message), Some(trace))
+        }
+    };
+    let committed = store
+        .finish_leased_run(
+            run.id,
+            worker,
+            RunCompletion {
+                http_status,
+                error: error.as_deref(),
+                log: log.as_deref(),
+                failure_trace: trace.as_deref(),
+            },
+        )
+        .await;
+    supervisor.abort();
+    let status = match committed {
+        Ok(Some(status)) => status,
+        Ok(None) => return,
+        Err(err) => {
+            error!(run_id = run.id, %err, "cannot commit run outcome");
+            return;
+        }
+    };
+    let _ = run_events.send(Value::from(crate::api::RunEvent {
+        run_id: run.id,
+        kind: "status",
+        status: Some(status.clone()),
+        step: None,
+        error: error.clone().filter(|_| status == "failed"),
+    }));
+    if status == "cancelled" {
+        return;
+    }
+    let event = if status == "failed" {
+        "failure"
+    } else {
+        "success"
+    };
+    send_notifications(
+        &store,
+        &outbound,
+        &task,
+        run.id,
+        event,
+        http_status,
+        error.as_deref(),
+        log.as_deref(),
+        email,
+    )
+    .await;
+    if status == "failed" {
+        // Retry scheduling: enqueue a delayed retry when the task asks for
+        // it and the retry chain has not exceeded retry_count (-1 = always).
+        let retry_count = task.retry_count.unwrap_or(0);
+        if retry_count != 0 {
+            let original = run.retry_of.unwrap_or(run.id);
+            let done = store.count_retries(original).await.unwrap_or(0);
+            let allowed = retry_count == -1 || done < retry_count;
+            if allowed {
+                let delay = task.retry_interval_seconds.filter(|v| *v > 0).unwrap_or(60);
+                match store.schedule_retry(task.id, original, delay).await {
+                    Ok(Some(retry)) => {
+                        info!(
+                            task_id = task.id,
+                            retry_run = retry.id,
+                            delay,
+                            "scheduled retry"
+                        );
                     }
+                    Ok(None) => {}
+                    Err(err) => error!(%err, task_id = task.id, "cannot schedule retry"),
                 }
             }
         }
@@ -888,6 +867,7 @@ async fn send_notifications(
             &payload,
             owner_default,
             email,
+            None,
         )
         .await
         {
@@ -927,6 +907,7 @@ async fn send_one(
     payload: &serde_json::Value,
     owner_default: Option<&crate::model::NotificationDefaultTemplate>,
     email: &EmailClient,
+    retry: Option<(&crate::model::NotificationDeliveryRecord, &str)>,
 ) -> anyhow::Result<()> {
     let title = vars.render(notification_template(
         action.title_template.as_deref(),
@@ -943,26 +924,39 @@ async fn send_one(
         body: &body,
         payload,
     };
-    let result = crate::delivery::deliver(
-        outbound,
-        &channel.kind,
-        &channel.config,
-        &message,
-        &|value| vars.render(value),
-        Some(email),
+    let render = |value: &str| vars.render(value);
+    let result = match tokio::time::timeout(
+        Duration::from_secs(60),
+        crate::delivery::deliver(
+            outbound,
+            &channel.kind,
+            &channel.config,
+            &message,
+            &render,
+            Some(email),
+        ),
     )
-    .await;
-    // Numbered from what is already on file so a manual retry continues the
-    // sequence instead of looking like a first attempt.
-    let attempt = store
-        .count_notification_attempts(vars.run_id, action.id, channel.id, event)
-        .await
-        .unwrap_or(0)
-        + 1;
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!("notification delivery timed out")),
+    };
     let (status, error_text) = match &result {
         Ok(()) => ("succeeded", None),
         Err(err) => ("failed", Some(err.to_string())),
     };
+    if let Some((delivery, token)) = retry {
+        anyhow::ensure!(
+            store
+                .finish_delivery_retry(delivery, token, error_text.as_deref())
+                .await?,
+            "notification retry lease was lost"
+        );
+        if let Some(error) = error_text {
+            warn!(delivery_id = delivery.id, error = %crate::redact::redact(&error), "notification was not delivered");
+        }
+        return Ok(());
+    }
     if let Err(err) = store
         .record_notification_delivery(
             vars.run_id,
@@ -971,7 +965,7 @@ async fn send_one(
             Some(channel.id),
             &channel.kind,
             event,
-            attempt,
+            1,
             status,
             None,
             error_text.as_deref(),
@@ -1006,7 +1000,7 @@ pub async fn retry_delivery(
     task: &Task,
     action: &crate::model::NotificationAction,
     channel: &crate::model::NotificationChannel,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     use anyhow::Context as _;
     let run = store
         .get_run(delivery.run_id)
@@ -1044,6 +1038,10 @@ pub async fn retry_delivery(
             .find(|row| row.event == event),
         _ => None,
     };
+    let token = format!("{:032x}", rand::random::<u128>());
+    if !store.claim_delivery_retry(delivery, &token).await? {
+        return Ok(false);
+    }
     send_one(
         store,
         outbound,
@@ -1055,47 +1053,37 @@ pub async fn retry_delivery(
         &payload,
         owner_default.as_ref(),
         email,
+        Some((delivery, &token)),
     )
-    .await
+    .await?;
+    Ok(true)
 }
 
 /// How often the re-send sweep looks for work. One minute: the shortest backoff
 /// is a minute, so a shorter interval would only re-read the same rows.
 const RETRY_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Wait before re-sending, indexed by the attempt that just failed: a minute,
-/// then five, then fifteen. Long enough that a site-wide outage is not hammered
-/// by every task at once, short enough that a transient failure is invisible.
-const RETRY_BACKOFF_SECS: [i64; 4] = [60, 300, 900, 3600];
-
 /// Attempts per delivery before the sweep leaves it failed for a human to see.
 /// One initial attempt plus three re-sends.
 const RETRY_MAX_ATTEMPTS: i64 = 4;
 
-fn retry_backoff(attempt: i64) -> i64 {
-    let index = usize::try_from(attempt.saturating_sub(1)).unwrap_or(0);
-    RETRY_BACKOFF_SECS[index.min(RETRY_BACKOFF_SECS.len() - 1)]
-}
-
 /// Re-send the notifications that failed and are due another attempt.
 ///
 /// The ledger is the queue: a failed attempt leaves a row, and this scans for
-/// the newest row of each delivery that is still failed. No new table, no
-/// in-memory state — an attempt made before a restart is picked up after it,
-/// which is the whole point of having recorded it.
+/// the newest row of each delivery that is still failed and due. An attempt
+/// made before a restart is picked up after its claim expires.
 async fn retry_failed_deliveries(store: &Store, outbound: &OutboundHttp, email: &EmailClient) {
-    let candidates = match store.list_retryable_deliveries(RETRY_MAX_ATTEMPTS).await {
+    let candidates = match store
+        .list_retryable_deliveries(RETRY_MAX_ATTEMPTS, Utc::now().timestamp())
+        .await
+    {
         Ok(rows) => rows,
         Err(err) => {
             error!(%err, "cannot load notification deliveries to retry");
             return;
         }
     };
-    let now = Utc::now().timestamp();
     for delivery in candidates {
-        if now - delivery.created_at < retry_backoff(delivery.attempt) {
-            continue;
-        }
         // Every reason below is permanent: nothing about waiting longer makes a
         // deleted channel come back. The attempt is still recorded, because it
         // is what advances the counter — otherwise the sweep would re-check the
@@ -1153,21 +1141,17 @@ async fn abandon_delivery(
 ) {
     let note = format!("not retried automatically: {reason}");
     warn!(delivery_id = delivery.id, %note, "giving up on a notification delivery");
-    if let Err(err) = store
-        .record_notification_delivery(
-            delivery.run_id,
-            delivery.task_id,
-            delivery.action_id,
-            delivery.channel_id,
-            &delivery.channel_kind,
-            &delivery.event,
-            delivery.attempt + 1,
-            "failed",
-            None,
-            Some(&note),
-        )
-        .await
-    {
+    let token = format!("{:032x}", rand::random::<u128>());
+    let result = async {
+        if store.claim_delivery_retry(delivery, &token).await? {
+            store
+                .finish_delivery_retry(delivery, &token, Some(&note))
+                .await?;
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(err) = result {
         warn!(delivery_id = delivery.id, %err, "cannot record the abandoned attempt");
     }
 }
@@ -1198,16 +1182,28 @@ fn spawn_run_supervisor(
         loop {
             ticker.tick().await;
             ticks += 1;
-            if let Ok(Some(run)) = store.get_run(run_id).await
-                && run.cancel_requested
-            {
-                cancellation.cancel();
-                return;
+            match store.get_run(run_id).await {
+                Ok(Some(run))
+                    if !run.cancel_requested
+                        && run.lease_owner.as_deref() == Some(&worker)
+                        && run
+                            .lease_expires_at
+                            .is_some_and(|expires| expires > Utc::now().timestamp()) => {}
+                Ok(_) => {
+                    cancellation.cancel();
+                    return;
+                }
+                Err(err) => warn!(%err, run_id, "cannot check run lease"),
             }
-            if ticks.is_multiple_of(60)
-                && let Err(err) = store.renew_run(run_id, &worker, 300).await
-            {
-                error!(%err, run_id, "cannot renew run lease");
+            if ticks.is_multiple_of(60) {
+                match store.renew_run(run_id, &worker, RUN_LEASE_SECS).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        cancellation.cancel();
+                        return;
+                    }
+                    Err(err) => error!(%err, run_id, "cannot renew run lease"),
+                }
             }
         }
     })
@@ -2390,19 +2386,6 @@ mod tests {
             next_occurrence(&due_probe_task("not a cron", None, None), chrono_tz::UTC),
             None
         );
-    }
-
-    /// The backoff has to grow and then stop growing: an attempt count that
-    /// exceeded the table would otherwise panic inside the sweep.
-    #[test]
-    fn retry_backoff_grows_then_saturates() {
-        assert_eq!(retry_backoff(1), 60);
-        assert_eq!(retry_backoff(2), 300);
-        assert_eq!(retry_backoff(3), 900);
-        assert_eq!(retry_backoff(4), 3600);
-        assert_eq!(retry_backoff(9), 3600);
-        // Attempt numbers below 1 are not a thing; they must not index backwards.
-        assert_eq!(retry_backoff(0), 60);
     }
 
     #[test]

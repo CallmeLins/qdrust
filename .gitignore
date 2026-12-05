@@ -12,6 +12,8 @@
 # Frontend
 /webui/node_modules/
 /webui/dist/
+/webui/test-results/
+/webui/playwright-report/
 /.npm-cache/
 coverage/
 

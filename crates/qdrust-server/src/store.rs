@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{TimeZone, Utc};
 use sqlx::{
-    Column, MySql, MySqlPool, Row, Sqlite, SqlitePool,
+    Acquire, Column, Executor, MySql, MySqlPool, Row, Sqlite, SqlitePool,
     mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlRow},
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
 };
@@ -44,6 +44,17 @@ static MYSQL_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migration
 /// never succeed for a pure-external user. It is never used for real hashing.
 const UNUSABLE_PASSWORD_HASH: &str =
     "$argon2id$v=19$m=0,t=0,p=0$unusable-sentinel$unusable-sentinel-external-user";
+
+#[derive(Clone, Copy)]
+pub struct RunCompletion<'a> {
+    pub http_status: Option<u16>,
+    pub error: Option<&'a str>,
+    pub log: Option<&'a str>,
+    pub failure_trace: Option<&'a str>,
+}
+
+pub const DELIVERY_RETRY_BACKOFF_SECS: [i64; 4] = [60, 300, 900, 3600];
+pub const DELIVERY_RETRY_LEASE_SECS: i64 = 300;
 
 /// Every table a backup carries, parents before children.
 ///
@@ -85,6 +96,21 @@ const BACKUP_TABLES: [&str; 23] = [
     "template_imports",
     "push_requests",
     "audit_logs",
+];
+
+const LEGACY_BACKUP_TABLES: [&str; 12] = [
+    "users",
+    "sessions",
+    "templates",
+    "tasks",
+    "runs",
+    "run_steps",
+    "notification_channels",
+    "notification_actions",
+    "plugins",
+    "site_settings",
+    "template_subscriptions",
+    "push_requests",
 ];
 
 /// `INSERT INTO \`table\`(\`a\`,\`b\`) VALUES(?,?)` for a restore.
@@ -1440,12 +1466,13 @@ macro_rules! define_store {
              WHERE r.cancel_requested=0 AND (r.status='pending' OR (r.status IN ('leased','running') AND r.lease_expires_at<=?)) \
              AND (r.run_after IS NULL OR r.run_after<=?) \
              AND (?<=0 OR (SELECT COUNT(*) FROM runs busy JOIN tasks busy_task ON busy_task.id=busy.task_id \
-                           WHERE busy_task.owner_id=t.owner_id AND busy.status IN ('leased','running'))<?) \
+                           WHERE busy_task.owner_id=t.owner_id AND busy.status IN ('leased','running') AND busy.lease_expires_at>?)<?) \
              ORDER BY COALESCE(t.priority,0) DESC, r.created_at, r.id LIMIT 1",
         )
         .bind(now)
         .bind(now)
         .bind(i64::from(max_per_owner))
+        .bind(now)
         .bind(i64::from(max_per_owner))
         .fetch_optional(&mut *tx)
         .await?;
@@ -1456,21 +1483,25 @@ macro_rules! define_store {
         let id: i64 = row.try_get("id")?;
         let updated = sqlx::query("UPDATE runs SET status='leased',lease_owner=?,lease_expires_at=?,attempt=attempt+1 WHERE id=? AND cancel_requested=0 AND (status='pending' OR (status IN ('leased','running') AND lease_expires_at<=?))")
             .bind(worker).bind(expires).bind(id).bind(now).execute(&mut *tx).await?;
-        tx.commit().await?;
         if updated.rows_affected() == 0 {
+            tx.rollback().await?;
             return Ok(None);
         }
+        sqlx::query("DELETE FROM run_steps WHERE run_id=?").bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
         self.get_run(id).await
     }
 
     pub async fn start_leased_run(&self, run_id: i64, worker: &str) -> Result<bool> {
-        Ok(sqlx::query("UPDATE runs SET status='running',started_at=? WHERE id=? AND status='leased' AND lease_owner=? AND cancel_requested=0")
-            .bind(Utc::now().timestamp()).bind(run_id).bind(worker).execute(&self.pool).await?.rows_affected() > 0)
+        let now = Utc::now().timestamp();
+        Ok(sqlx::query("UPDATE runs SET status='running',started_at=? WHERE id=? AND status='leased' AND lease_owner=? AND lease_expires_at>? AND cancel_requested=0")
+            .bind(now).bind(run_id).bind(worker).bind(now).execute(&self.pool).await?.rows_affected() > 0)
     }
 
     pub async fn renew_run(&self, run_id: i64, worker: &str, lease_seconds: i64) -> Result<bool> {
-        Ok(sqlx::query("UPDATE runs SET lease_expires_at=? WHERE id=? AND status IN ('leased','running') AND lease_owner=?")
-            .bind(Utc::now().timestamp() + lease_seconds.max(1)).bind(run_id).bind(worker).execute(&self.pool).await?.rows_affected() > 0)
+        let now = Utc::now().timestamp();
+        Ok(sqlx::query("UPDATE runs SET lease_expires_at=? WHERE id=? AND status IN ('leased','running') AND lease_owner=? AND lease_expires_at>? AND cancel_requested=0")
+            .bind(now + lease_seconds.max(1)).bind(run_id).bind(worker).bind(now).execute(&self.pool).await?.rows_affected() > 0)
     }
 
     pub async fn cancel_run(&self, run_id: i64) -> Result<bool> {
@@ -1510,6 +1541,67 @@ macro_rules! define_store {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn finish_leased_run(
+        &self,
+        run_id: i64,
+        worker: &str,
+        completion: RunCompletion<'_>,
+    ) -> Result<Option<String>> {
+        let now = Utc::now().timestamp();
+        let status = if completion.error.is_some() { "failed" } else { "succeeded" };
+        let error = completion.error.map(crate::redact::redact);
+        let log = completion.log.map(crate::redact::redact);
+        let trace = completion.failure_trace.map(crate::redact::redact);
+        let mut tx = self.pool.begin().await?;
+        let changed = sqlx::query(
+            "UPDATE runs SET status=CASE WHEN cancel_requested=1 THEN 'cancelled' ELSE ? END,
+             http_status=CASE WHEN cancel_requested=1 THEN NULL ELSE ? END,
+             error=CASE WHEN cancel_requested=1 THEN NULL ELSE ? END,
+             log=CASE WHEN cancel_requested=1 THEN NULL ELSE ? END,
+             failure_trace=CASE WHEN cancel_requested=1 THEN NULL ELSE ? END,
+             finished_at=?, lease_owner=NULL, lease_expires_at=NULL
+             WHERE id=? AND status='running' AND lease_owner=? AND lease_expires_at>?",
+        )
+        .bind(status)
+        .bind(completion.http_status.map(i64::from))
+        .bind(&error)
+        .bind(&log)
+        .bind(&trace)
+        .bind(now)
+        .bind(run_id)
+        .bind(worker)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let (task_id, status): (i64, String) =
+            sqlx::query_as("SELECT task_id,status FROM runs WHERE id=?")
+                .bind(run_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if status != "cancelled" {
+            sqlx::query("UPDATE tasks SET last_run_at=?,last_status=?,last_error=? WHERE id=?")
+                .bind(now)
+                .bind(completion.http_status.map(i64::from))
+                .bind(&error)
+                .bind(task_id)
+                .execute(&mut *tx)
+                .await?;
+            if trace.is_some() {
+                sqlx::query("UPDATE runs SET failure_trace=NULL WHERE task_id=? AND id<>? AND failure_trace IS NOT NULL")
+                    .bind(task_id)
+                    .bind(run_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(Some(status))
     }
 
     /// Persist the QD-style log line (the final __log__ value) for a run.
@@ -1660,6 +1752,26 @@ macro_rules! define_store {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn record_leased_run_step(&self, step: &RunStep, worker: &str) -> Result<bool> {
+        let error = step.error.as_deref().map(crate::redact::redact);
+        let mut tx = self.pool.begin().await?;
+        let active = sqlx::query("UPDATE runs SET lease_owner=lease_owner WHERE id=? AND status='running' AND lease_owner=? AND lease_expires_at>?")
+            .bind(step.run_id).bind(worker).bind(Utc::now().timestamp()).execute(&mut *tx).await?;
+        if active.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO run_steps(run_id,step_index,name,status,http_status,body_size,error,started_at,finished_at)
+             VALUES (?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(step.run_id).bind(step.step_index).bind(&step.name).bind(&step.status)
+        .bind(step.http_status).bind(step.body_size).bind(error.as_deref())
+        .bind(step.started_at).bind(step.finished_at).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn list_run_steps(&self, run_id: i64) -> Result<Vec<RunStep>> {
@@ -2194,6 +2306,7 @@ macro_rules! define_store {
     pub async fn list_retryable_deliveries(
         &self,
         max_attempts: i64,
+        now: i64,
     ) -> Result<Vec<NotificationDeliveryRecord>> {
         // The shared field list has no alias, and the NOT EXISTS below has to
         // name the outer row. Aliasing it here keeps one column list rather
@@ -2203,22 +2316,78 @@ macro_rules! define_store {
             "FROM notification_deliveries d",
             1,
         );
+        let [first, second, third, later] = DELIVERY_RETRY_BACKOFF_SECS;
+        let due = format!("d.created_at + CASE d.attempt WHEN 1 THEN {first} WHEN 2 THEN {second} WHEN 3 THEN {third} ELSE {later} END");
         let rows = sqlx::query(&format!(
             "{fields} WHERE d.status='failed' AND d.attempt<?
                AND d.action_id IS NOT NULL AND d.channel_id IS NOT NULL
+               AND (d.retry_claim_until IS NULL OR d.retry_claim_until<=?)
+               AND {due}<=?
                AND NOT EXISTS (
                  SELECT 1 FROM notification_deliveries later
                  WHERE later.run_id=d.run_id AND later.action_id=d.action_id
                    AND later.channel_id=d.channel_id AND later.event=d.event
-                   AND later.attempt>d.attempt)
-             ORDER BY d.id LIMIT 200"
+                   AND (later.attempt>d.attempt OR (later.attempt=d.attempt AND later.id>d.id)))
+             ORDER BY {due},d.id LIMIT 200"
         ))
         .bind(max_attempts)
+        .bind(now)
+        .bind(now)
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
             .map(notification_delivery_record_from_row)
             .collect()
+    }
+
+    pub async fn claim_delivery_retry(&self, delivery: &NotificationDeliveryRecord, token: &str) -> Result<bool> {
+        let (Some(action_id), Some(channel_id)) = (delivery.action_id, delivery.channel_id) else {
+            return Ok(false);
+        };
+        let now = Utc::now().timestamp();
+        let mut tx = self.pool.begin().await?;
+        let claimed = sqlx::query(
+            "UPDATE notification_deliveries SET retry_claim_token=?,retry_claim_until=?
+             WHERE id=? AND (retry_claim_until IS NULL OR retry_claim_until<=?)",
+        ).bind(token).bind(now + DELIVERY_RETRY_LEASE_SECS).bind(delivery.id).bind(now)
+            .execute(&mut *tx).await?.rows_affected() != 0;
+        if !claimed {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let latest: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM notification_deliveries WHERE run_id=? AND action_id=? AND channel_id=? AND event=?
+             ORDER BY attempt DESC,id DESC LIMIT 1",
+        ).bind(delivery.run_id).bind(action_id).bind(channel_id).bind(&delivery.event)
+            .fetch_optional(&mut *tx).await?;
+        if latest != Some(delivery.id) {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn finish_delivery_retry(&self, delivery: &NotificationDeliveryRecord, token: &str, error: Option<&str>) -> Result<bool> {
+        let status = if error.is_some() { "failed" } else { "succeeded" };
+        let now = Utc::now().timestamp();
+        let mut tx = self.pool.begin().await?;
+        let claimed = sqlx::query(
+            "UPDATE notification_deliveries SET retry_claim_token=NULL,retry_claim_until=NULL
+             WHERE id=? AND retry_claim_token=? AND retry_claim_until>?",
+        ).bind(delivery.id).bind(token).bind(now).execute(&mut *tx).await?.rows_affected() != 0;
+        if !claimed {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO notification_deliveries(run_id,task_id,action_id,channel_id,channel_kind,event,attempt,status,error,created_at)
+             VALUES (?,?,?,?,?,?,?,?,?,?)",
+        ).bind(delivery.run_id).bind(delivery.task_id).bind(delivery.action_id).bind(delivery.channel_id)
+            .bind(&delivery.channel_kind).bind(&delivery.event).bind(delivery.attempt + 1).bind(status)
+            .bind(error.map(crate::redact::redact)).bind(now).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Attempts already recorded for this exact (run, action, channel, event)
@@ -3886,9 +4055,15 @@ macro_rules! define_store {
             "exported_at".to_string(),
             JsonValue::from(Utc::now().timestamp()),
         );
+        let mut conn = self.pool.acquire().await?;
+        if stringify!($db) == "MySql" {
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .execute(&mut *conn).await?;
+        }
+        let mut snapshot = conn.begin().await?;
         for table in BACKUP_TABLES {
             let rows: Vec<JsonValue> = sqlx::query(&format!("SELECT * FROM `{table}`"))
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *snapshot)
                 .await?
                 .into_iter()
                 .map(|row| {
@@ -3915,6 +4090,7 @@ macro_rules! define_store {
                 .collect::<Result<Vec<_>>>()?;
             out.insert(table.to_string(), JsonValue::Array(rows));
         }
+        snapshot.commit().await?;
         Ok(JsonValue::Object(out))
     }
 
@@ -3933,6 +4109,34 @@ macro_rules! define_store {
             version == 1,
             "unsupported backup schema_version {version} (expected 1)"
         );
+        for table in LEGACY_BACKUP_TABLES {
+            ensure!(object.contains_key(table), "missing required backup table {table}");
+        }
+        let mut inserts = Vec::new();
+        for (table, value) in object {
+            if matches!(table.as_str(), "schema_version" | "exported_at") {
+                continue;
+            }
+            ensure!(BACKUP_TABLES.contains(&table.as_str()), "unknown backup table {table}");
+            let rows = value.as_array().with_context(|| format!("backup table {table} must be an array"))?;
+            let Some(first) = rows.first() else { continue; };
+            let first = first.as_object().with_context(|| format!("invalid first row in backup table {table}"))?;
+            ensure!(!first.is_empty(), "empty row in backup table {table}");
+            let schema = self.pool.describe(&format!("SELECT * FROM `{table}` WHERE 1=0")).await?;
+            let columns: Vec<_> = first.keys().cloned().collect();
+            for column in &columns {
+                ensure!(schema.columns().iter().any(|valid| valid.name() == column),
+                    "unknown column {column} in backup table {table}");
+            }
+            for (index, row) in rows.iter().enumerate() {
+                let row = row.as_object().with_context(|| format!("invalid row {index} in backup table {table}"))?;
+                ensure!(row.len() == columns.len() && columns.iter().all(|column| row.contains_key(column)),
+                    "inconsistent columns in row {index} of backup table {table}");
+                ensure!(row.values().all(|value| !value.is_array() && !value.is_object() && (!value.is_u64() || value.is_i64())),
+                    "invalid value in row {index} of backup table {table}");
+            }
+            inserts.push((table.as_str(), columns, rows));
+        }
         let mut tx = self.pool.begin().await?;
         // Backwards through the load order, so a child table is always cleared
         // before the parent it points at. Every table is cleared, not only the
@@ -3948,27 +4152,14 @@ macro_rules! define_store {
         // written before a table existed simply has no rows for it, so the
         // format needs no version bump for the tables added since.
         for table in BACKUP_TABLES {
-            let Some(rows) = object.get(table).and_then(|v| v.as_array()) else {
+            let Some((_, columns, rows)) = inserts.iter().find(|(name, _, _)| *name == table) else {
                 continue;
             };
-            if rows.is_empty() {
-                continue;
-            }
-            let columns: Vec<String> = rows[0]
-                .as_object()
-                .map(|row| row.keys().cloned().collect())
-                .unwrap_or_default();
-            if columns.is_empty() {
-                continue;
-            }
-            let sql = insert_statement(table, &columns);
-            for row in rows {
-                let Some(row_map) = row.as_object() else {
-                    continue;
-                };
+            let sql = insert_statement(table, columns);
+            for row in *rows {
                 let mut query = sqlx::query::<$db>(&sql);
-                for column in &columns {
-                    let value = row_map.get(column).cloned().unwrap_or(JsonValue::Null);
+                for column in columns {
+                    let value = row[column].clone();
                     query = match value {
                         JsonValue::Null => query.bind(Option::<i64>::None),
                         JsonValue::Number(n) => {
@@ -4519,6 +4710,7 @@ impl Store {
         pub async fn cancel_run(run_id: i64) -> Result<bool> { run_id };
         pub async fn recover_expired_runs() -> Result<u64> {  };
         pub async fn finish_run(run_id: i64, http_status: Option<u16>, error: Option<&str>) -> Result<()> { run_id, http_status, error };
+        pub async fn finish_leased_run(run_id: i64, worker: &str, completion: RunCompletion<'_>) -> Result<Option<String>> { run_id, worker, completion };
         pub async fn record_run_log(run_id: i64, log: &str) -> Result<()> { run_id, log };
         pub async fn record_latest_failed_run_trace(task_id: i64, run_id: i64, trace: &str) -> Result<()> { task_id, run_id, trace };
         pub async fn delete_run(run_id: i64) -> Result<bool> { run_id };
@@ -4526,6 +4718,7 @@ impl Store {
         pub async fn delete_all_runs() -> Result<u64> {  };
         pub async fn delete_runs_for_task(task_id: i64) -> Result<u64> { task_id };
         pub async fn record_run_step(step: &RunStep) -> Result<()> { step };
+        pub async fn record_leased_run_step(step: &RunStep, worker: &str) -> Result<bool> { step, worker };
         pub async fn list_run_steps(run_id: i64) -> Result<Vec<RunStep>> { run_id };
         pub async fn list_run_steps_for_owner(run_id: i64, owner_id: i64) -> Result<Option<Vec<RunStep>>> { run_id, owner_id };
         pub async fn get_run(id: i64) -> Result<Option<Run>> { id };
@@ -4554,7 +4747,9 @@ impl Store {
         pub async fn list_notification_deliveries_for_run(run_id: i64) -> Result<Vec<NotificationDeliveryRecord>> { run_id };
         pub async fn list_notification_deliveries_for_run_owner(run_id: i64, owner_id: i64) -> Result<Option<Vec<NotificationDeliveryRecord>>> { run_id, owner_id };
         pub async fn get_notification_delivery(id: i64) -> Result<Option<NotificationDeliveryRecord>> { id };
-        pub async fn list_retryable_deliveries(max_attempts: i64) -> Result<Vec<NotificationDeliveryRecord>> { max_attempts };
+        pub async fn list_retryable_deliveries(max_attempts: i64, now: i64) -> Result<Vec<NotificationDeliveryRecord>> { max_attempts, now };
+        pub async fn claim_delivery_retry(delivery: &NotificationDeliveryRecord, token: &str) -> Result<bool> { delivery, token };
+        pub async fn finish_delivery_retry(delivery: &NotificationDeliveryRecord, token: &str, error: Option<&str>) -> Result<bool> { delivery, token, error };
         pub async fn count_notification_attempts(run_id: i64, action_id: i64, channel_id: i64, event: &str) -> Result<i64> { run_id, action_id, channel_id, event };
         pub async fn create_plugin(owner_id: i64, input: CreatePluginManifest) -> Result<PluginManifest> { owner_id, input };
         pub async fn list_plugins(owner_id: i64) -> Result<Vec<PluginManifest>> { owner_id };
@@ -7345,7 +7540,10 @@ mod tests {
 
         // A first failure is retryable.
         record_delivery(&store, run.id, task.id, 7, 11, 1, "failed").await;
-        let due = store.list_retryable_deliveries(max).await.unwrap();
+        let due = store
+            .list_retryable_deliveries(max, i64::MAX)
+            .await
+            .unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!((due[0].attempt, due[0].action_id), (1, Some(7)));
 
@@ -7354,7 +7552,7 @@ mod tests {
         record_delivery(&store, run.id, task.id, 7, 11, 2, "succeeded").await;
         assert!(
             store
-                .list_retryable_deliveries(max)
+                .list_retryable_deliveries(max, i64::MAX)
                 .await
                 .unwrap()
                 .is_empty(),
@@ -7365,7 +7563,7 @@ mod tests {
         record_delivery(&store, run.id, task.id, 8, 11, max, "failed").await;
         assert!(
             store
-                .list_retryable_deliveries(max)
+                .list_retryable_deliveries(max, i64::MAX)
                 .await
                 .unwrap()
                 .is_empty()
@@ -7373,7 +7571,10 @@ mod tests {
 
         // A different binding on the same run is its own delivery.
         record_delivery(&store, run.id, task.id, 9, 12, 1, "failed").await;
-        let due = store.list_retryable_deliveries(max).await.unwrap();
+        let due = store
+            .list_retryable_deliveries(max, i64::MAX)
+            .await
+            .unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].action_id, Some(9));
 
@@ -7384,7 +7585,87 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(store.list_retryable_deliveries(max).await.unwrap().len(), 1);
+        assert_eq!(
+            store
+                .list_retryable_deliveries(max, i64::MAX)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn delivery_retry_claim_is_exclusive_and_checks_the_latest_attempt() {
+        let store = Store::connect("sqlite::memory:", 1, 1).await.unwrap();
+        let task = store.create(input("one delivery")).await.unwrap();
+        let run = store.enqueue_run(task.id).await.unwrap().unwrap();
+        record_delivery(&store, run.id, task.id, 1, 1, 1, "failed").await;
+        let delivery = store
+            .list_retryable_deliveries(4, i64::MAX)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let (manual, sweep) = tokio::join!(
+            store.claim_delivery_retry(&delivery, "manual"),
+            store.claim_delivery_retry(&delivery, "sweep")
+        );
+        let (manual, sweep) = (manual.unwrap(), sweep.unwrap());
+        assert_ne!(manual, sweep);
+        let (winner, loser) = if manual {
+            ("manual", "sweep")
+        } else {
+            ("sweep", "manual")
+        };
+        assert!(
+            store
+                .list_retryable_deliveries(4, delivery.created_at + 90)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !store
+                .finish_delivery_retry(&delivery, loser, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .finish_delivery_retry(&delivery, winner, None)
+                .await
+                .unwrap()
+        );
+        assert!(!store.claim_delivery_retry(&delivery, loser).await.unwrap());
+        let attempts = store
+            .list_notification_deliveries_for_run(run.id)
+            .await
+            .unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[1].status, "succeeded");
+    }
+
+    #[tokio::test]
+    async fn retry_batch_filters_backoff_before_applying_its_limit() {
+        let store = Store::connect("sqlite::memory:", 1, 1).await.unwrap();
+        let task = store.create(input("retry backlog")).await.unwrap();
+        let run = store.enqueue_run(task.id).await.unwrap().unwrap();
+        for action in 1..=200 {
+            record_delivery(&store, run.id, task.id, action, 1, 3, "failed").await;
+        }
+        record_delivery(&store, run.id, task.id, 201, 1, 1, "failed").await;
+        let rows = store
+            .list_notification_deliveries_for_run(run.id)
+            .await
+            .unwrap();
+        let latest = rows.last().unwrap();
+        let due = store
+            .list_retryable_deliveries(4, latest.created_at + 60)
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, latest.id);
     }
 
     async fn owned_task(store: &Store, owner: i64, name: &str) -> Task {
@@ -7557,6 +7838,104 @@ mod tests {
         assert_eq!(
             store.get_run(run_id).await.unwrap().unwrap().status,
             "succeeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn reclaimed_run_rejects_the_previous_workers_writes() {
+        let store = Store::connect("sqlite::memory:", 1, 1).await.unwrap();
+        let task = store.create(input("fenced run")).await.unwrap();
+        let run = store.enqueue_run(task.id).await.unwrap().unwrap();
+        store.claim_run("old", 300).await.unwrap().unwrap();
+        assert!(store.start_leased_run(run.id, "old").await.unwrap());
+        let step = RunStep {
+            id: 0,
+            run_id: run.id,
+            step_index: 0,
+            name: "old step".into(),
+            status: "succeeded".into(),
+            http_status: Some(200),
+            body_size: 0,
+            error: None,
+            started_at: 1,
+            finished_at: 2,
+        };
+        assert!(store.record_leased_run_step(&step, "old").await.unwrap());
+        sqlx::query("UPDATE runs SET lease_expires_at=0 WHERE id=?")
+            .bind(run.id)
+            .execute(store.sqlite_pool())
+            .await
+            .unwrap();
+        assert!(!store.renew_run(run.id, "old", 300).await.unwrap());
+        store.claim_run("new", 300).await.unwrap().unwrap();
+        assert!(store.start_leased_run(run.id, "new").await.unwrap());
+        assert!(store.list_run_steps(run.id).await.unwrap().is_empty());
+        assert!(!store.record_leased_run_step(&step, "old").await.unwrap());
+        let stale = RunCompletion {
+            http_status: None,
+            error: Some("old error"),
+            log: None,
+            failure_trace: Some("old trace"),
+        };
+        assert_eq!(
+            store.finish_leased_run(run.id, "old", stale).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            store.get_run(run.id).await.unwrap().unwrap().status,
+            "running"
+        );
+        assert!(
+            store
+                .get(task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_run_at
+                .is_none()
+        );
+        let fresh = RunCompletion {
+            http_status: Some(204),
+            error: None,
+            log: Some("new log"),
+            failure_trace: None,
+        };
+        assert_eq!(
+            store
+                .finish_leased_run(run.id, "new", fresh)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("succeeded")
+        );
+        let result = store.get_run(run.id).await.unwrap().unwrap();
+        assert_eq!(result.log.as_deref(), Some("new log"));
+        assert_eq!(result.http_status, Some(204));
+
+        let next = store.enqueue_run(task.id).await.unwrap().unwrap();
+        store.claim_run("next", 300).await.unwrap().unwrap();
+        assert!(store.start_leased_run(next.id, "next").await.unwrap());
+        assert!(store.cancel_run(next.id).await.unwrap());
+        assert_eq!(
+            store
+                .finish_leased_run(next.id, "next", stale)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("cancelled")
+        );
+        assert!(
+            store
+                .get_run(next.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .error
+                .is_none()
+        );
+        assert_eq!(
+            store.get(task.id).await.unwrap().unwrap().last_status,
+            Some(204)
         );
     }
 
@@ -8092,6 +8471,42 @@ mod tests {
         assert_eq!(restored.grp.as_deref(), Some("prod"));
         assert_eq!(target.list().await.unwrap().len(), 1);
         assert_eq!(target.list_users().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn restore_preflight_preserves_data_and_accepts_legacy_tables() {
+        use serde_json::json;
+        let store = Store::connect("sqlite::memory:", 1, 1).await.unwrap();
+        let task = store.create(input("keep me")).await.unwrap();
+        let backup = store.export_data().await.unwrap();
+        let mut missing = backup.clone();
+        missing.as_object_mut().unwrap().remove("tasks");
+        let mut bad_table = backup.clone();
+        bad_table["tasks"] = json!({});
+        let mut bad_column = backup.clone();
+        bad_column["tasks"][0]["not_a_column"] = json!(1);
+        let mut bad_row = backup.clone();
+        bad_row["tasks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 2}));
+        for invalid in [missing, bad_table, bad_column, bad_row] {
+            assert!(store.import_data(&invalid).await.is_err());
+        }
+        let mut duplicate = backup.clone();
+        duplicate["tasks"]
+            .as_array_mut()
+            .unwrap()
+            .push(backup["tasks"][0].clone());
+        assert!(store.import_data(&duplicate).await.is_err());
+        assert_eq!(store.get(task.id).await.unwrap().unwrap().name, "keep me");
+        let mut legacy = backup;
+        legacy.as_object_mut().unwrap().retain(|name, _| {
+            matches!(name.as_str(), "schema_version" | "exported_at")
+                || LEGACY_BACKUP_TABLES.contains(&name.as_str())
+        });
+        store.import_data(&legacy).await.unwrap();
+        assert_eq!(store.get(task.id).await.unwrap().unwrap().name, "keep me");
     }
 
     /// The backup list has to name every table the migrations create.

@@ -8,6 +8,7 @@
     "build": "vue-tsc --noEmit && vite build",
     "lint": "vue-tsc --noEmit",
     "test": "vitest run",
+    "test:e2e": "playwright test",
     "generate:api": "openapi-typescript ../docs/openapi-v1.json -o src/generated/api.ts"
   },
   "dependencies": {
@@ -15,6 +16,7 @@
     "vue": "^3.5.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@types/node": "^24.0.0",
     "@vitejs/plugin-vue": "^6.0.8",
     "openapi-typescript": "^7.10.1",

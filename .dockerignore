@@ -7,5 +7,7 @@ data
 target
 webui/dist
 webui/node_modules
+webui/test-results
+webui/playwright-report
 *.log
 .env

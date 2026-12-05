@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch, type Ref } from "vue";
 import {
-  Activity, ArrowLeft, ArrowRight, ArrowUpDown, Bell, BellOff, CalendarClock, Check, CheckCircle2, ChevronDown, ChevronRight, CircleHelp, Copy, Download, Eye, FileJson2, FileText, FileUp,
+  Activity, ArrowRight, ArrowUpDown, Bell, BellOff, CalendarClock, Check, CheckCircle2, ChevronDown, ChevronRight, CircleHelp, Copy, Download, Eye, FileJson2, FileText, FileUp,
   LayoutDashboard, Library as LibraryIcon, Loader2, LogOut, Mail, Menu, Monitor, Moon, MoreVertical, NotebookPen, Pencil, Play, Plus, Power, PowerOff, RefreshCw, Search, Send,
   Settings, ShieldCheck, Sun, Trash2, Undo2, Upload, Users, X, XCircle, Zap, KeyRound,
 } from "@lucide/vue";
@@ -10,6 +10,8 @@ import HarEditor from "./HarEditor.vue";
 import Dropdown from "./Dropdown.vue";
 import Pager from "./Pager.vue";
 import Avatar from "./Avatar.vue";
+import TaskFormDialog, { type TaskForm } from "./TaskFormDialog.vue";
+import TaskRunHistory from "./TaskRunHistory.vue";
 import { AVATARS, avatarName } from "./avatars";
 import { consumeLogoutReturn, emptyHarDoc, formatRunTime, groupBindingsByTask, harDocumentFrom, localLoginAvailable, markLogoutReturn, oidcLogoutUrl, orderTemplatesForNewTask, ssoAvailable, ssoOnly, taskOutcome, type NotificationBindingGroup } from "./utils";
 import { useCursorPager, usePager, usePageSize } from "./pagination";
@@ -219,6 +221,15 @@ const deliveryRun = ref<Run | null>(null);
 const deliveries = ref<NotificationDeliveryRecord[]>([]);
 const deliveriesLoading = ref(false);
 const retryingDeliveryId = ref<number | null>(null);
+function sameDelivery(left: NotificationDeliveryRecord, right: NotificationDeliveryRecord) {
+  return left.run_id === right.run_id && left.action_id === right.action_id &&
+    left.channel_id === right.channel_id && left.event === right.event;
+}
+function canRetryDelivery(record: NotificationDeliveryRecord) {
+  return record.action_id != null && record.channel_id != null && !deliveries.value.some((other) =>
+    sameDelivery(other, record) && (other.attempt > record.attempt || (other.attempt === record.attempt && other.id > record.id)),
+  );
+}
 async function openDeliveries(run: Run) {
   deliveryRun.value = run;
   deliveries.value = [];
@@ -242,7 +253,7 @@ async function retryDelivery(record: NotificationDeliveryRecord) {
   retryingDeliveryId.value = record.id;
   try {
     deliveries.value = await api.retryDelivery(record.id);
-    const latest = deliveries.value[deliveries.value.length - 1];
+    const latest = deliveries.value.findLast((row) => sameDelivery(row, record));
     if (latest?.status === "succeeded") notify(t("deliveryRetried"));
     else notify(latest?.error || t("deliveryRetryFailed"), "error");
   } catch (cause) {
@@ -257,27 +268,6 @@ function toggleRowMenu(id: number) {
   openRowMenu.value = openRowMenu.value === id ? null : id;
 }
 
-interface TaskForm {
-  id: number | null;
-  name: string;
-  cron: string;
-  scheduleTime: string;
-  scheduleDays: string;
-  scheduleAdvanced: boolean;
-  randomDelay: string;
-  disabled: boolean;
-  grp: string;
-  templateId: number | null;
-  timeoutSeconds: string;
-  retryCount: string;
-  retryInterval: string;
-  priority: string;
-  timezone: string;
-  /** Proxy for this task's runs; blank means direct. Sent on every save so a
-   *  cleared field removes a stored proxy. */
-  proxy: string;
-  variables: { name: string; value: string }[];
-}
 const blankTaskForm = (): TaskForm => ({ id: null, name: "", cron: "", scheduleTime: "08:00:00", scheduleDays: "1", scheduleAdvanced: false, randomDelay: "", disabled: false, grp: "", templateId: null, timeoutSeconds: "", retryCount: "", retryInterval: "", priority: "", timezone: "", proxy: "", variables: [] });
 const taskForm = reactive<TaskForm>(blankTaskForm());
 const templatesForSelect = computed(() => templates.value);
@@ -369,8 +359,6 @@ function rowsToVariables(rows: { name: string; value: string }[]): Record<string
   for (const row of rows) if (row.name.trim()) out[row.name.trim()] = row.value;
   return out;
 }
-function addVariableRow() { taskForm.variables.push({ name: "", value: "" }); }
-function removeVariableRow(index: number) { taskForm.variables.splice(index, 1); }
 
 /** 可视化定时 → cron（7 段含秒）：每天/每 N 天在指定时刻执行 */
 function buildCron(): string {
@@ -3298,41 +3286,12 @@ onUnmounted(() => window.clearInterval(refreshTimer));
       </div>
 
       <!-- ===== TASK RUNS ===== -->
-      <div v-else-if="view === 'taskRuns'" class="page">
-        <section class="page-heading">
-          <div><h1>{{ t('runHistory') }}</h1><p v-if="runHistoryTask">{{ runHistoryTask.name }}</p></div>
-          <button class="secondary-button" @click="backToTasks"><ArrowLeft :size="16" />{{ t('back') }}</button>
-        </section>
-        <section class="task-section">
-          <div class="toolbar">
-            <span class="run-toolbar">
-              <button class="icon-button" :title="t('refresh')" @click="runHistoryTask && loadTaskRuns(runHistoryTask.id)"><RefreshCw :size="18" /></button>
-              <button class="icon-button" type="button" :title="t('latestFailureLogHint')" :disabled="failureTraceLoading" @click="openFailureTrace"><FileText :size="18" /></button>
-              <button class="icon-button" :title="t('clearRuns')" @click="clearTaskRuns"><Trash2 :size="18" /></button>
-            </span>
-          </div>
-          <div v-if="!(runsByTask[runHistoryTask?.id ?? -1]?.length)" class="empty-state"><Activity :size="24" /><h2>{{ t('noRuns') }}</h2></div>
-          <div v-else class="table-wrap">
-            <table>
-              <thead><tr>
-                <th>{{ t('time') }}</th><th>{{ t('status') }}</th><th class="run-log-col">{{ t('log') }}</th><th>{{ t('manage') }}</th>
-              </tr></thead>
-              <tbody>
-                <tr v-for="run in runsByTask[runHistoryTask?.id ?? -1]" :key="run.id">
-                  <td class="run-time">{{ formatRunTime(run.started_at ?? run.created_at, undefined, runHistoryTask?.timezone || undefined) }}</td>
-                  <td><strong :class="runStatusClass(run.status)">{{ runStatusLabel(run.status) }}</strong></td>
-                  <td class="run-log-col"><span class="run-log">{{ runLogText(run) }}</span></td>
-                  <td class="row-actions">
-                    <button class="icon-button" :title="t('deliveryLedger')" @click="openDeliveries(run)"><Bell :size="15" /></button>
-                    <button v-if="['pending','leased','running'].includes(run.status)" class="icon-button" :title="t('cancelRun')" @click="cancelRun(run)"><X :size="15" /></button>
-                    <button class="icon-button" :title="t('deleteRun')" @click="removeRun(run)"><Trash2 :size="15" /></button>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </section>
-      </div>
+      <TaskRunHistory v-else-if="view === 'taskRuns'" :task="runHistoryTask"
+        :runs="runsByTask[runHistoryTask?.id ?? -1] ?? []" :failure-trace-loading="failureTraceLoading"
+        :run-status-class="runStatusClass" :run-status-label="runStatusLabel" :run-log-text="runLogText"
+        @back="backToTasks" @refresh="runHistoryTask && loadTaskRuns(runHistoryTask.id)"
+        @failure-trace="openFailureTrace" @clear="clearTaskRuns" @deliveries="openDeliveries"
+        @cancel="cancelRun" @remove="removeRun" />
 
       <!-- ===== TEMPLATES ===== -->
       <div v-else-if="view === 'templates'" class="page">
@@ -4051,108 +4010,12 @@ onUnmounted(() => window.clearInterval(refreshTimer));
     </main>
 
     <!-- ===== CREATE / EDIT TASK MODAL ===== -->
-    <div v-if="showCreate" class="modal-backdrop" @click.self="showCreate = false">
-      <form class="modal" @submit.prevent="submitTask">
-        <div class="modal-header">
-          <div><h2>{{ taskForm.id ? t('editTask') : t('newTask') }}</h2></div>
-          <button class="icon-button" type="button" :title="t('close')" @click="showCreate = false"><X :size="20" /></button>
-        </div>
-        <label>{{ t('taskName') }}<input v-model="taskForm.name" required maxlength="100" /></label>
-        <label>{{ t('template') }}
-          <Dropdown v-model="taskForm.templateId" :options="templateDropdownOptions" :placeholder="t('selectTemplate')" filterable :filter-placeholder="t('templateFilterPlaceholder')" :filter-empty-label="t('filterNoMatch')" @change="onTemplatePicked" />
-        </label>
-        <small v-if="taskForm.templateId == null && taskForm.id == null" class="kv-hint">{{ t('templateRequiredHint') }}</small>
-        <div class="schedule-head">
-          <span>{{ t('scheduleMode') }}</span>
-          <div class="seg" role="group">
-            <button
-              type="button"
-              :class="{ active: !taskForm.scheduleAdvanced }"
-              :aria-pressed="!taskForm.scheduleAdvanced"
-              @click="taskForm.scheduleAdvanced = false"
-            >{{ t('scheduleVisual') }}</button>
-            <button
-              type="button"
-              :class="{ active: taskForm.scheduleAdvanced }"
-              :aria-pressed="taskForm.scheduleAdvanced"
-              @click="taskForm.scheduleAdvanced = true"
-            >{{ t('scheduleCronMode') }}</button>
-          </div>
-        </div>
-        <div class="form-row schedule-fields">
-          <template v-if="!taskForm.scheduleAdvanced">
-            <label>{{ t('scheduleEveryDays') }}<input v-model="taskForm.scheduleDays" type="number" min="1" max="366" /></label>
-            <label>{{ t('scheduleTime') }}<input v-model="taskForm.scheduleTime" type="time" step="1" required /></label>
-          </template>
-          <label v-else class="field-full">{{ t('cron') }}<input v-model="taskForm.cron" required placeholder="0 0 8 * * * *" /></label>
-        </div>
-        <div class="form-row schedule-fields">
-          <label>{{ t('randomDelayMax') }}<input v-model="taskForm.randomDelay" type="number" min="0" max="604800" placeholder="0" /></label>
-        </div>
-        <small class="kv-hint">{{ taskForm.scheduleAdvanced ? t('scheduleCronHint') : t('scheduleHint') }}</small>
-        <label>{{ t('group') }}<input v-model="taskForm.grp" list="grp-options" :placeholder="t('group')" /></label>
-        <datalist id="grp-options"><option v-for="g in taskGroups" :key="g" :value="g" /></datalist>
-        <div class="form-row form-row-4">
-          <label :title="t('timeoutSecondsHint')">{{ t('timeoutSeconds') }}<input v-model="taskForm.timeoutSeconds" type="number" min="1" placeholder="30" /></label>
-          <label :title="t('retryCountHint')">{{ t('retryCount') }}<input v-model="taskForm.retryCount" type="number" placeholder="0" /></label>
-          <label :title="t('retryIntervalHint')">{{ t('retryInterval') }}<input v-model="taskForm.retryInterval" type="number" min="1" placeholder="60" /></label>
-          <label :title="t('priorityHint')">{{ t('priority') }}<input v-model="taskForm.priority" type="number" placeholder="0" /></label>
-        </div>
-        <small class="kv-hint">{{ t('taskNumericHint') }}</small>
-        <label :title="t('timezoneHint')">{{ t('timezone') }}
-          <Dropdown v-model="taskForm.timezone" :options="timezoneDropdownOptions" />
-        </label>
-        <label :title="t('taskProxyHint')">{{ t('proxy') }}
-          <input v-model="taskForm.proxy" placeholder="http://127.0.0.1:8080" />
-        </label>
-        <small class="kv-hint">{{ t('taskProxyHint') }}</small>
-        <label class="kv-label">{{ t('variables') }}
-          <span class="kv-rows">
-            <span v-for="(row, i) in taskForm.variables" :key="i" class="kv-row">
-              <span v-if="row.name === 'username' || row.name === 'password'" class="credential-label">{{ row.name === 'username' ? t('username') : t('password') }}</span>
-              <input v-else v-model="row.name" :placeholder="t('variableName')" />
-              <input v-model="row.value" :type="row.name === 'password' ? 'password' : 'text'" :placeholder="row.name === 'username' ? t('username') : row.name === 'password' ? t('password') : t('variableValue')" :autocomplete="row.name === 'password' ? 'current-password' : 'off'" />
-              <button class="icon-button" type="button" :title="t('delete')" @click="removeVariableRow(i)"><X :size="14" /></button>
-            </span>
-            <button class="secondary-button kv-add" type="button" @click="addVariableRow"><Plus :size="14" />{{ t('addVariable') }}</button>
-          </span>
-          <small class="kv-hint">{{ taskForm.templateId ? t('templateVarsHint') : t('variablesHint') }}</small>
-        </label>
-        <div class="notify-block field-wide">
-          <label class="checkbox"><input v-model="notifyEnabled" type="checkbox" />{{ t('taskNotifyEnable') }}</label>
-          <div v-if="notifyEnabled" class="check-list notify-channels">
-            <label v-for="channel in enabledChannels" :key="channel.id" class="check-row">
-              <input type="checkbox" :checked="notifyChannelIds.includes(channel.id)" @change="toggleNotifyChannel(channel.id)" />
-              <span class="check-row-name">{{ channel.name }}</span>
-              <span class="chip">{{ channelKindLabel(channel.kind) }}</span>
-            </label>
-            <div v-if="enabledChannels.length === 0" class="muted">{{ t('notifyNoChannels') }}</div>
-          </div>
-          <small v-if="notifyEnabled" class="kv-hint">{{ t('taskNotifyHint') }}</small>
-        </div>
-        <label class="checkbox"><input v-model="taskForm.disabled" type="checkbox" />{{ t('createPaused') }}</label>
-        <div v-if="testing || testResult" class="template-test">
-          <div class="template-test-head">
-            <strong>{{ t('templateTestResult') }}</strong>
-            <span v-if="testing" class="muted">{{ t('templateTestRunning') }}</span>
-            <span v-else-if="testResult?.log" class="muted">{{ testResult.log }}</span>
-          </div>
-          <ol v-if="testResult?.steps?.length" class="template-test-steps">
-            <li v-for="step in testResult.steps" :key="step.index">
-              <span class="chip" :class="{ 'chip-ok': step.status < 400 }">{{ step.status }}</span>
-              <code>{{ step.url }}</code>
-              <span class="muted">{{ step.body_size }} B</span>
-            </li>
-          </ol>
-          <p v-else-if="testResult" class="muted">{{ t('templateTestNoSteps') }}</p>
-        </div>
-        <div class="modal-actions">
-          <button v-if="taskForm.templateId != null" class="secondary-button" type="button" :disabled="testing" @click="runTemplateTest"><Play :size="14" />{{ testing ? t('templateTestRunning') : t('templateTest') }}</button>
-          <button class="secondary-button" type="button" @click="showCreate = false">{{ t('cancel') }}</button>
-          <button class="primary-button" type="submit">{{ taskForm.id ? t('saveTask') : t('createTask') }}</button>
-        </div>
-      </form>
-    </div>
+    <TaskFormDialog v-if="showCreate" :model-value="taskForm" v-model:notify-enabled="notifyEnabled"
+      :template-dropdown-options="templateDropdownOptions" :timezone-dropdown-options="timezoneDropdownOptions"
+      :task-groups="taskGroups" :enabled-channels="enabledChannels" :notify-channel-ids="notifyChannelIds"
+      :channel-kind-label="channelKindLabel" :testing="testing" :test-result="testResult"
+      @close="showCreate = false" @submit="submitTask" @template-picked="onTemplatePicked"
+      @toggle-notify-channel="toggleNotifyChannel" @test="runTemplateTest" />
 
     <!-- ===== IMPORT / EDIT HAR MODAL ===== -->
     <div v-if="showImport" class="modal-backdrop modal-backdrop-wide" @click.self="closeHarEditor()">
@@ -4368,7 +4231,7 @@ onUnmounted(() => window.clearInterval(refreshTimer));
                   <div v-if="row.error" class="delivery-error">{{ row.error }}</div>
                 </td>
                 <td class="row-actions">
-                  <button class="secondary-button" type="button" :disabled="retryingDeliveryId != null" @click="retryDelivery(row)">
+                  <button v-if="canRetryDelivery(row)" class="secondary-button" type="button" :disabled="retryingDeliveryId != null" @click="retryDelivery(row)">
                     <Send :size="14" />{{ retryingDeliveryId === row.id ? t('sending') : t('deliveryRetry') }}
                   </button>
                 </td>

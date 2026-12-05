@@ -2507,7 +2507,7 @@ async fn retry_notification_delivery(
     // in the ledger with the channel's own reason, and the caller gets that list
     // back so it can show "still failing, here is why". Only a failure to read
     // or write the ledger below is a 500.
-    if let Err(err) = crate::scheduler::retry_delivery(
+    if !crate::scheduler::retry_delivery(
         store,
         &state.outbound,
         &email,
@@ -2516,9 +2516,12 @@ async fn retry_notification_delivery(
         &action,
         &channel,
     )
-    .await
+    .await?
     {
-        tracing::warn!(delivery_id = id, %err, "retry notification delivery failed");
+        return Err(ApiError::Conflict(
+            "delivery_retry_conflict",
+            "Only the latest attempt can be retried, and a retry may already be in progress".into(),
+        ));
     }
     // Report the attempt that was just written rather than a cached copy.
     let rows = store
